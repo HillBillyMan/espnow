@@ -58,10 +58,18 @@
 #  define ESPNOW_WIFI_IF    ESP_IF_WIFI_AP
 #endif
 
+/* ── Mode-toggle button (BOOT button on ESP32-S3 dev-kits) ─────────── */
+/* GPIO_NUM_0 is the on-board BOOT button (active-LOW, internal pull-up).
+ * A short press toggles between ROLE_DISCOVERING (broadcast) and
+ * ROLE_IDLE (sensor-only).  If a WT peer MAC was already registered it
+ * is cleared from the peer table so the next discovery finds a new one. */
+#define BOOT_BUTTON_GPIO    GPIO_NUM_0
+
 /* ── Push-to-Talk button ────────────────────────────────────────────── */
-/* GPIO_NUM_0 is the BOOT button on most ESP32-S3 dev-kits (active LOW).
-   Change to match your hardware.                                        */
-#define PTT_BUTTON_GPIO     GPIO_NUM_0
+/* External PTT button (active-HIGH, internal pull-down).
+ * Must be on a different GPIO than BOOT_BUTTON_GPIO.
+ * Change to match your hardware wiring.                                 */
+#define PTT_BUTTON_GPIO     GPIO_NUM_1
 
 /* ── ESP-NOW tunables ───────────────────────────────────────────────── */
 #define ESPNOW_QUEUE_SIZE   8
@@ -145,15 +153,25 @@ void espnow_wifi_init(void);
 /**
  * @brief  Initialise the shared ESP-NOW layer for the integrated firmware.
  *
- *         Performs:
- *           • esp_now_init()
- *           • Registers unified send_cb / recv_cb
- *           • Sets PMK
- *           • Adds the sensor gateway as a permanent peer
- *           • Calls wt_espnow_subsystem_init() to add the broadcast peer
- *             and launch the WT discovery / PTT / audio tasks
- *           • Sets the internal espnow_ready flag so espnow_send_task
- *             begins transmitting
+ *         Performs the following steps in order, matching the state-machine
+ *         contract (discovery must complete before sensor TX begins):
+ *
+ *           1. esp_now_init(), register unified send_cb / recv_cb, set PMK.
+ *
+ *           2. wt_espnow_subsystem_init() — adds the unencrypted broadcast
+ *              peer and launches the three WT tasks (audio_tx_task,
+ *              button_task, espnow_wt).  The device enters ROLE_DISCOVERING
+ *              and immediately begins sending broadcast frames to find the
+ *              peer.
+ *
+ *           3. Adds the sensor gateway as a permanent unicast peer.  No
+ *              data is sent to it yet; espnow_send_task() is gated on
+ *              g_role == ROLE_IDLE, which is only reached after discovery
+ *              handshake succeeds and the WT peer's MAC is registered as
+ *              an encrypted unicast entry (LMK set, encrypt = true).
+ *
+ *           4. Sets the internal s_espnow_ready flag, allowing
+ *              espnow_send_task() to begin polling the role state.
  *
  * @return ESP_OK on success.
  */

@@ -10,6 +10,7 @@
 
 #include "system.h"
 #include "I2C_sensor.h"
+#include "gas_sensor.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -147,17 +148,27 @@ void trigger_task(void *pvParameter)
     i2c_sensors_calibrate_baseline();
 
     while (1) {
-        /* ── Heart-rate proxy check ── */
-        float avg_ir             = i2c_sensors_get_avg_ir();
-        float heart_rate_percent = (avg_ir / 1000000.0f) * 100.0f;
-        bool  should_trigger     = false;
+        bool  should_trigger = false;
 
-        if (heart_rate_percent > HEART_RATE_PERCENT_THRESHOLD) {
-            ESP_LOGI(TAG, "Alert: high HR proxy %.2f%%", heart_rate_percent);
+        /* ── Heart-rate BPM check (real PBA beats, not IR proxy) ─── */
+        int bpm = i2c_sensors_get_bpm();
+
+        if (bpm > HR_HIGH_BPM_THRESHOLD) {
+            ESP_LOGW(TAG, "Alert: heart rate too HIGH – %d BPM", bpm);
+            should_trigger = true;
+        } else if (bpm > 0 && bpm < HR_LOW_BPM_THRESHOLD) {
+            ESP_LOGW(TAG, "Alert: heart rate too LOW – %d BPM", bpm);
             should_trigger = true;
         }
 
-        /* ── Accelerometer delta check ── */
+        /* ── Gas sensor check ────────────────────────────────────── */
+        float gas_ppm = gas_sensor_read_ppm();
+        if (gas_ppm >= GAS_PPM_THRESHOLD) {
+            ESP_LOGW(TAG, "Alert: gas level HIGH – %.2f ppm", gas_ppm);
+            should_trigger = true;
+        }
+
+        /* ── Accelerometer delta check ───────────────────────────── */
         int16_t ax, ay, az;
         int16_t bx, by, bz;
         i2c_sensors_get_accel(&ax, &ay, &az);

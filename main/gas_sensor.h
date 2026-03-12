@@ -19,6 +19,9 @@
 
 #include "esp_adc/adc_oneshot.h"
 
+/* Relay trigger threshold – matches the reference firmware value.          */
+#define GAS_PPM_THRESHOLD  1000.0f
+
 /**
  * @brief  Configure the MQ-2 ADC channel on the supplied unit handle.
  *         The ADC unit must already be created with adc_oneshot_new_unit().

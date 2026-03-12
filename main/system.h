@@ -15,7 +15,8 @@
  * Alert / trigger task
  * ────────────────────
  *   Runs at 10 Hz.  Fires the relay when:
- *     • Heart-rate proxy exceeds HEART_RATE_PERCENT_THRESHOLD, OR
+ *     • Real BPM exceeds HR_HIGH_BPM_THRESHOLD or drops below HR_LOW_BPM_THRESHOLD, OR
+ *     • Gas PPM exceeds GAS_PPM_THRESHOLD (defined in gas_sensor.h), OR
  *     • Accelerometer delta exceeds its threshold for 3 consecutive cycles.
  */
 #ifndef SYSTEM_H
@@ -29,7 +30,8 @@
 #define RELAY_DEBOUNCE_MS   3000   /* minimum ms between relay triggers  */
 
 /* ── Alert thresholds ─────────────────────────────────────────────── */
-#define HEART_RATE_PERCENT_THRESHOLD  89.0f
+#define HR_HIGH_BPM_THRESHOLD         160    /* relay fires if BPM exceeds this   */
+#define HR_LOW_BPM_THRESHOLD           40    /* relay fires if BPM falls below this (must be > 0) */
 #define ACCEL_X_THRESHOLD             720
 #define ACCEL_Y_THRESHOLD             720
 #define ACCEL_Z_THRESHOLD             1000

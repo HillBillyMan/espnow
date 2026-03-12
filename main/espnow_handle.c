@@ -3,6 +3,26 @@
  *
  * All ESP-NOW logic lives here:
  *
+ *   STATE-MACHINE ORDER
+ *   ───────────────────
+ *   1. ROLE_DISCOVERING
+ *      Both devices send unencrypted BROADCAST frames.  When a peer's
+ *      response with state=1 is received the device:
+ *        a) Registers the peer MAC address in the ESP-NOW peer table with
+ *           encrypt=true and the configured LMK (secure unicast channel).
+ *        b) Stops broadcasting (send_param->broadcast = false).
+ *        c) Advances to ROLE_IDLE.
+ *
+ *   2. ROLE_IDLE
+ *      Peer is known and no PTT call is in progress.  The WT link is now
+ *      fully encrypted unicast.  espnow_send_task() takes this opportunity
+ *      to forward sensor JSON to the gateway at 1 Hz.
+ *
+ *   3. ROLE_TRANSMITTING / ROLE_RECEIVING
+ *      PTT call in progress.  Sensor JSON transmissions are suspended for
+ *      the duration to avoid channel contention.  When the call ends the
+ *      device returns to ROLE_IDLE and sensor TX resumes.
+ *
  *   SENSOR DISPATCH
  *   ───────────────
  *   unified_send_cb / unified_recv_cb  – single registered callback pair.
@@ -12,14 +32,27 @@
  *     recv_cb: routes broadcast / WT-sized packets to WT, logs the rest.
  *   espnow_wifi_init()  – initialise WiFi for ESP-NOW.
  *   espnow_init_shared() – full init: callbacks, PMK, gateway peer, WT boot.
- *   espnow_send_task()  – builds JSON from sensor getters and sends to gateway.
+ *   espnow_send_task()  – builds JSON from sensor getters and sends to gateway
+ *                         ONLY while g_role == ROLE_IDLE.
  *
  *   WALKIE-TALKIE SUBSYSTEM
  *   ───────────────────────
  *   wt_inject_send_event / wt_inject_recv_event / wt_is_peer_mac
  *   wt_espnow_subsystem_init()  – integrated-build entry point.
  *   example_espnow_init()       – standalone-build entry point.
- *   audio_tx_task / button_task / example_espnow_task
+ *   audio_tx_task / button_task / mode_button_task / example_espnow_task
+ *
+ *   mode_button_task  (BOOT button, GPIO 0, active-LOW)
+ *   ────────────────
+ *   Toggles between ROLE_DISCOVERING and ROLE_IDLE on each press:
+ *     ROLE_DISCOVERING → ROLE_IDLE   : stops broadcasting, enters
+ *                                      sensor-only mode (no WT peer needed).
+ *     Any other role   → ROLE_DISCOVERING : aborts any active PTT call,
+ *                                      removes the previously registered
+ *                                      peer MAC from the ESP-NOW table
+ *                                      (if present), resets the send-param
+ *                                      block, and fires a fresh broadcast
+ *                                      so a new peer can be found.
  */
 
 #include "espnow_handle.h"
@@ -75,7 +108,7 @@ uint8_t s_example_broadcast_mac[ESP_NOW_ETH_ALEN] = {
 
 /* Sensor gateway MAC                                                   */
 uint8_t g_gateway_mac[ESP_NOW_ETH_ALEN] = {
-    0x94, 0xa9, 0x90, 0x0c, 0xf0, 0xe0
+    0xb8, 0xf8, 0x62, 0xe2, 0xd4, 0x68
 };
 
 /* ══════════════════════════════════════════════════════════════════
@@ -91,15 +124,30 @@ static volatile bool   g_peer_known = false;
 static uint16_t s_seq[EXAMPLE_ESPNOW_DATA_MAX];
 
 typedef enum {
-    ROLE_DISCOVERING,   /* broadcasting to find a WT peer              */
-    ROLE_HANDSHAKING,   /* unicast handshake in progress               */
-    ROLE_IDLE,          /* peer established, no voice traffic          */
-    ROLE_TRANSMITTING,  /* local PTT active, streaming audio to peer   */
-    ROLE_RECEIVING,     /* remote PTT active, playing audio from peer  */
+    /* Step 1 – Unencrypted broadcast until the WT peer is found.
+     *          Sensor JSON is suppressed during this phase.          */
+    ROLE_DISCOVERING,
+
+    /* Step 2 – Peer MAC registered, encrypted unicast active.
+     *          Sensor JSON is forwarded to the gateway at 1 Hz.     */
+    ROLE_IDLE,
+
+    /* Step 3a – PTT held: streaming mic audio to the peer.
+     *           Sensor JSON is suspended for the call duration.      */
+    ROLE_TRANSMITTING,
+
+    /* Step 3b – Peer is streaming: writing received audio to I2S.
+     *           Sensor JSON is suspended for the call duration.      */
+    ROLE_RECEIVING,
 } device_role_t;
 
 static volatile device_role_t g_role = ROLE_DISCOVERING;
 static TaskHandle_t           s_audio_tx_handle = NULL;
+
+/* Pointer to the discovery send-parameter block allocated in
+ * wt_start_tasks().  Stored here so mode_button_task can reset the
+ * broadcast state without needing the pointer as a task parameter.    */
+static example_espnow_send_param_t *s_send_param = NULL;
 
 /* Flag cleared until espnow_init_shared() completes                   */
 static volatile bool s_espnow_ready = false;
@@ -288,11 +336,37 @@ static void standalone_recv_cb(const esp_now_recv_info_t *recv_info,
 void espnow_send_task(void *pvParameter)
 {
     while (1) {
-        /* Only transmit sensor data when the WT subsystem is idle.
-         * Suppress during discovery / handshaking (peer not yet known),
-         * during active voice TX (would compete with audio frames), and
-         * during voice RX (courtesy – reduces channel congestion).      */
-        if (!s_espnow_ready || g_role != ROLE_IDLE) {
+        if (!s_espnow_ready) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        /* ── State-machine gate ──────────────────────────────────────
+         * Sensor JSON must only be sent to the gateway when the WT
+         * subsystem is in the IDLE state:
+         *
+         *   ROLE_DISCOVERING  →  suppress: WT peer not yet found;
+         *                        the channel is being used for
+         *                        unencrypted broadcast handshakes.
+         *
+         *   ROLE_TRANSMITTING /
+         *   ROLE_RECEIVING    →  suppress: PTT call in progress;
+         *                        sending JSON now would contend with
+         *                        the real-time audio stream.
+         *
+         *   ROLE_IDLE         →  allow: peer is known, encrypted
+         *                        unicast is established, channel
+         *                        is free.
+         * ──────────────────────────────────────────────────────────── */
+        if (g_role == ROLE_DISCOVERING) {
+            ESP_LOGD(TAG, "Sensor TX deferred – WT discovery in progress");
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        if (g_role != ROLE_IDLE) {
+            /* ROLE_TRANSMITTING or ROLE_RECEIVING                     */
+            ESP_LOGD(TAG, "Sensor TX suspended – PTT call active");
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
@@ -303,7 +377,7 @@ void espnow_send_task(void *pvParameter)
         float   gas_ppm     = gas_sensor_read_ppm();
         float   avg_ir      = i2c_sensors_get_avg_ir();
         uint32_t red        = i2c_sensors_get_red();
-        float   hr_pct      = (avg_ir / 1000000.0f) * 100.0f;
+        int     bpm         = i2c_sensors_get_bpm();
         bool    relay_on    = relay_is_active();
 
         int16_t ax, ay, az;
@@ -311,24 +385,23 @@ void espnow_send_task(void *pvParameter)
 
         /* ── Serial log ── */
         ESP_LOGI("SENSOR",
-                 "IR(avg): %.0f | RED: %" PRIu32
+                 "BPM: %d | IR(avg): %.0f | RED: %" PRIu32
                  " | Accel: X=%d Y=%d Z=%d"
-                 " | HR%%: %.2f | Batt: %.2fV (%.1f%%)"
+                 " | Batt: %.2fV (%.1f%%)"
                  " | Gas: %.2f ppm | Relay: %s",
-                 avg_ir, red, ax, ay, az,
-                 hr_pct, bat_v, bat_pct, gas_ppm,
+                 bpm, avg_ir, red, ax, ay, az,
+                 bat_v, bat_pct, gas_ppm,
                  relay_on ? "ON" : "OFF");
 
         /* ── JSON payload ── */
         char payload[256];
         snprintf(payload, sizeof(payload),
-                 "{\"ir\":%.0f,\"red\":%" PRIu32
+                 "{\"bpm\":%d,\"ir\":%.0f,\"red\":%" PRIu32
                  ",\"accel_x\":%d,\"accel_y\":%d,\"accel_z\":%d"
-                 ",\"hr_percent\":%.2f,\"battery\":%.2f"
-                 ",\"battery_percent\":%.2f,\"gas_ppm\":%.2f"
-                 ",\"relay\":%s}",
-                 avg_ir, red, ax, ay, az,
-                 hr_pct, bat_v, bat_pct, gas_ppm,
+                 ",\"battery\":%.2f,\"battery_percent\":%.2f"
+                 ",\"gas_ppm\":%.2f,\"relay\":%s}",
+                 bpm, avg_ir, red, ax, ay, az,
+                 bat_v, bat_pct, gas_ppm,
                  relay_on ? "true" : "false");
 
         /* ── Transmit to gateway ── */
@@ -439,8 +512,125 @@ static void button_task(void *pv)
 }
 
 /* ══════════════════════════════════════════════════════════════════
- * WT main event-loop task (discovery → PTT routing)
+ * Mode-toggle helper: tear down old peer, restart broadcast discovery
+ *
+ * Called from mode_button_task whenever the device needs to leave its
+ * current role and re-enter ROLE_DISCOVERING.  Safe to call from any
+ * role including ROLE_TRANSMITTING (it aborts the PTT call first).
  * ══════════════════════════════════════════════════════════════════ */
+
+static void reset_to_discovering(void)
+{
+    /* ── 1. Abort any active PTT call ──────────────────────────────── */
+    if (g_role == ROLE_TRANSMITTING) {
+        /* Setting ROLE_IDLE stops the audio_tx_task inner loop.
+         * The CTRL_STOP is sent with the old peer MAC which is still
+         * valid at this point (removed in step 2 below).              */
+        g_role = ROLE_IDLE;
+        send_packet(EXAMPLE_ESPNOW_DATA_CTRL_STOP, NULL, 0);
+        ESP_LOGI(TAG, "Mode: PTT call aborted");
+    }
+
+    /* ── 2. Remove old WT peer from the ESP-NOW peer table ─────────── */
+    if (g_peer_known) {
+        ESP_LOGI(TAG, "Mode: removing old peer " MACSTR,
+                 MAC2STR(s_peer_mac));
+        /* Clear g_peer_known FIRST so wt_is_peer_mac() returns false
+         * immediately, preventing any stale send_cb from giving the
+         * audio semaphore while we clean up.                          */
+        g_peer_known = false;
+        if (esp_now_is_peer_exist(s_peer_mac)) {
+            esp_now_del_peer(s_peer_mac);
+        }
+        memset(s_peer_mac, 0, ESP_NOW_ETH_ALEN);
+    }
+
+    /* ── 3. Reset the discovery send-parameter block ───────────────── */
+    s_send_param->broadcast = true;
+    s_send_param->state     = 0;
+    s_send_param->magic     = esp_random();
+    memcpy(s_send_param->dest_mac, s_example_broadcast_mac, ESP_NOW_ETH_ALEN);
+    discovery_data_prepare(s_send_param);
+
+    /* ── 4. Enter ROLE_DISCOVERING and fire the first broadcast ─────── *
+     * Setting the role before calling esp_now_send ensures that the    *
+     * SEND_CB arrives with g_role == ROLE_DISCOVERING so the event     *
+     * loop's discovery phase handles it and re-broadcasts continuously. */
+    g_role = ROLE_DISCOVERING;
+
+    esp_err_t err = esp_now_send(s_send_param->dest_mac,
+                                  s_send_param->buffer,
+                                  s_send_param->len);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Mode: re-broadcast failed: %s", esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "Mode: discovery restarted (magic=0x%08" PRIx32 ")",
+                 s_send_param->magic);
+    }
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * Mode-toggle button task  (BOOT button, 10 ms poll, 20 ms debounce)
+ *
+ * A single press cycles the device between two top-level modes:
+ *
+ *   ROLE_DISCOVERING  →  ROLE_IDLE
+ *     Stops the outgoing broadcast stream.  The device enters
+ *     sensor-only mode: JSON is forwarded to the gateway at 1 Hz
+ *     without requiring a WT peer.
+ *
+ *   Any other role  →  ROLE_DISCOVERING
+ *     Aborts a PTT call if one is in progress, removes the previously
+ *     registered WT peer MAC from the ESP-NOW table (so the next
+ *     discovery can lock onto a fresh device), and re-starts the
+ *     broadcast handshake.
+ * ══════════════════════════════════════════════════════════════════ */
+
+static void mode_button_task(void *pv)
+{
+    gpio_config_t cfg = {
+        .pin_bit_mask = (1ULL << BOOT_BUTTON_GPIO),
+        .mode         = GPIO_MODE_INPUT,
+        .pull_up_en   = GPIO_PULLUP_ENABLE,   /* BOOT button is active-LOW */
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&cfg));
+
+    bool       last_level  = true;            /* idle = HIGH (active-LOW) */
+    TickType_t last_change = xTaskGetTickCount();
+
+    ESP_LOGI(TAG, "Mode button armed on GPIO %d (active-LOW)", BOOT_BUTTON_GPIO);
+
+    while (1) {
+        bool       level = (bool)gpio_get_level(BOOT_BUTTON_GPIO);
+        TickType_t now   = xTaskGetTickCount();
+
+        if (level != last_level &&
+            (now - last_change) >= pdMS_TO_TICKS(BTN_DEBOUNCE_MS)) {
+            last_level  = level;
+            last_change = now;
+
+            if (!level) { /* ── pressed (LOW) ── */
+                if (g_role == ROLE_DISCOVERING) {
+                    /* ── DISCOVERING → IDLE (sensor-only, no WT peer) ── */
+                    s_send_param->broadcast = false;
+                    g_role = ROLE_IDLE;
+                    ESP_LOGI(TAG,
+                             "Mode button: broadcast stopped → sensor-only"
+                             " (no WT peer; press again to re-discover)");
+                } else {
+                    /* ── IDLE / TRANSMITTING / RECEIVING → DISCOVERING ── */
+                    ESP_LOGI(TAG, "Mode button: returning to broadcast discovery");
+                    reset_to_discovering();
+                }
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+
 
 static void example_espnow_task(void *pvParameter)
 {
@@ -478,15 +668,8 @@ static void example_espnow_task(void *pvParameter)
 
     while (xQueueReceive(s_espnow_queue, &evt, portMAX_DELAY) == pdTRUE) {
 
-        /* ══════════════════════════════════════════════════════════
-         * POST-HANDSHAKE: audio / control routing
-         * Routes incoming frames once a WT peer is fully established
-         * (ROLE_IDLE / ROLE_TRANSMITTING / ROLE_RECEIVING).
-         * ══════════════════════════════════════════════════════════ */
-        if (g_role == ROLE_IDLE       ||
-            g_role == ROLE_TRANSMITTING ||
-            g_role == ROLE_RECEIVING) {
-
+        /* ── POST-DISCOVERY: audio / control routing ── */
+        if (g_role != ROLE_DISCOVERING) {
             if (evt.id != EXAMPLE_ESPNOW_RECV_CB) continue;
 
             example_espnow_event_recv_cb_t *rcb = &evt.info.recv_cb;
@@ -538,65 +721,23 @@ static void example_espnow_task(void *pvParameter)
             continue;
         }
 
-        /* ══════════════════════════════════════════════════════════
-         * DISCOVERY + HANDSHAKING PHASE
-         *
-         * Three-step sequence:
-         *   Step 1 – DISCOVERING: both devices broadcast with state=0
-         *            (haven't seen peer) until each sees the other.
-         *            When our own state reaches 1 (seen peer), we
-         *            elevate to state=1 in outgoing frames.
-         *   Step 2 – HANDSHAKING (initiator): on receiving state=1
-         *            from the peer we stop broadcasting, store the
-         *            peer MAC, and send a unicast frame with state=2
-         *            ("I am registering you as my WT peer").
-         *   Step 3 – ROLE_IDLE:
-         *            • If we receive state=2 while still DISCOVERING
-         *              the other side beat us to it; we add them,
-         *              reply with unicast state=3 (ACK), and go IDLE.
-         *            • If we receive state=2 while HANDSHAKING (both
-         *              sent state=2 at nearly the same time) we reply
-         *              with state=3 and go IDLE.
-         *            • If we receive state=3 while HANDSHAKING the
-         *              peer ACKed our registration; go IDLE.
-         *
-         * All unicast frames use the encrypted peer entry added when
-         * we first saw the peer's broadcast (CONFIG_ESPNOW_LMK).
-         * ══════════════════════════════════════════════════════════ */
+        /* ── DISCOVERY PHASE ── */
         switch (evt.id) {
 
-        /* ── Send-complete callback ────────────────────────────── */
         case EXAMPLE_ESPNOW_SEND_CB: {
             example_espnow_event_send_cb_t *scb = &evt.info.send_cb;
-
-            if (g_role == ROLE_DISCOVERING &&
-                IS_BROADCAST_ADDR(scb->mac_addr) &&
-                send_param->broadcast) {
-                /* Keep re-broadcasting until we have seen the peer  */
-                if (send_param->delay > 0)
-                    vTaskDelay(pdMS_TO_TICKS(send_param->delay));
-                ESP_LOGI(TAG, "Discovery: re-broadcast (state=%u)",
-                         send_param->state);
-                memcpy(send_param->dest_mac,
-                       s_example_broadcast_mac, ESP_NOW_ETH_ALEN);
-                discovery_data_prepare(send_param);
-                esp_now_send(send_param->dest_mac,
-                             send_param->buffer, send_param->len);
-
-            } else if (g_role == ROLE_HANDSHAKING &&
-                       scb->status != ESP_NOW_SEND_SUCCESS) {
-                /* Unicast handshake frame was not delivered – retry  */
-                ESP_LOGW(TAG, "Handshake TX failed – retrying");
-                vTaskDelay(pdMS_TO_TICKS(
-                    send_param->delay > 0 ? send_param->delay : 50));
-                discovery_data_prepare(send_param);
-                esp_now_send(send_param->dest_mac,
-                             send_param->buffer, send_param->len);
-            }
+            if (!IS_BROADCAST_ADDR(scb->mac_addr) ||
+                !send_param->broadcast) break;
+            if (send_param->delay > 0)
+                vTaskDelay(pdMS_TO_TICKS(send_param->delay));
+            ESP_LOGI(TAG, "Discovery: re-broadcast");
+            memcpy(send_param->dest_mac, scb->mac_addr, ESP_NOW_ETH_ALEN);
+            discovery_data_prepare(send_param);
+            esp_now_send(send_param->dest_mac,
+                         send_param->buffer, send_param->len);
             break;
         }
 
-        /* ── Receive callback ──────────────────────────────────── */
         case EXAMPLE_ESPNOW_RECV_CB: {
             example_espnow_event_recv_cb_t *rcb = &evt.info.recv_cb;
             int ret = discovery_data_parse(rcb->data, rcb->data_len,
@@ -606,61 +747,11 @@ static void example_espnow_task(void *pvParameter)
             if (ret != EXAMPLE_ESPNOW_DATA_BROADCAST) break;
 
             ESP_LOGI(TAG,
-                     "Discovery/HS: rx #%u from " MACSTR
+                     "Discovery: rx #%u from " MACSTR
                      "  state=%u magic=0x%08" PRIx32,
                      recv_seq, MAC2STR(rcb->mac_addr),
                      recv_state, recv_magic);
 
-            /* ── state=2 or state=3: handshake unicast frames ──── */
-            if (recv_state == 2) {
-                /* The peer is registering us as their WT partner.
-                 * Add them encrypted (if not already present), save
-                 * their MAC, reply with unicast state=3 ACK, and
-                 * transition to ROLE_IDLE regardless of our current
-                 * discovery sub-state.                              */
-                if (!esp_now_is_peer_exist(rcb->mac_addr)) {
-                    esp_now_peer_info_t *peer = calloc(1, sizeof(*peer));
-                    if (!peer) { ESP_LOGE(TAG, "Peer alloc fail"); break; }
-                    peer->channel = CONFIG_ESPNOW_CHANNEL;
-                    peer->ifidx   = ESPNOW_WIFI_IF;
-                    peer->encrypt = true;
-                    memcpy(peer->lmk,       CONFIG_ESPNOW_LMK, ESP_NOW_KEY_LEN);
-                    memcpy(peer->peer_addr, rcb->mac_addr,     ESP_NOW_ETH_ALEN);
-                    ESP_ERROR_CHECK(esp_now_add_peer(peer));
-                    free(peer);
-                }
-                memcpy(s_peer_mac,           rcb->mac_addr, ESP_NOW_ETH_ALEN);
-                memcpy(send_param->dest_mac, rcb->mac_addr, ESP_NOW_ETH_ALEN);
-                send_param->broadcast = false;
-                send_param->state     = 3; /* ACK */
-                g_peer_known          = true;
-                discovery_data_prepare(send_param);
-                esp_now_send(send_param->dest_mac,
-                             send_param->buffer, send_param->len);
-                g_role = ROLE_IDLE;
-                ESP_LOGI(TAG,
-                         "Handshake: peer " MACSTR " confirmed (sent ACK)"
-                         " → IDLE  |  Press GPIO %d to transmit",
-                         MAC2STR(s_peer_mac), PTT_BUTTON_GPIO);
-                break;
-            }
-
-            if (recv_state == 3 && g_role == ROLE_HANDSHAKING) {
-                /* Peer acknowledged our state=2 registration frame.
-                 * Unicast channel is now fully established.          */
-                g_peer_known = true;
-                g_role       = ROLE_IDLE;
-                ESP_LOGI(TAG,
-                         "Handshake: ACK received from " MACSTR
-                         " → IDLE  |  Press GPIO %d to transmit",
-                         MAC2STR(s_peer_mac), PTT_BUTTON_GPIO);
-                break;
-            }
-
-            /* ── state=0 / state=1: normal broadcast discovery ─── */
-
-            /* Add sender as an encrypted peer the first time we see
-             * their broadcast (LMK used for all subsequent unicasts) */
             if (!esp_now_is_peer_exist(rcb->mac_addr)) {
                 esp_now_peer_info_t *peer = calloc(1, sizeof(*peer));
                 if (!peer) { ESP_LOGE(TAG, "Peer alloc fail"); break; }
@@ -671,32 +762,32 @@ static void example_espnow_task(void *pvParameter)
                 memcpy(peer->peer_addr, rcb->mac_addr,     ESP_NOW_ETH_ALEN);
                 ESP_ERROR_CHECK(esp_now_add_peer(peer));
                 free(peer);
-                ESP_LOGI(TAG,
-                         "Discovery: registered encrypted peer " MACSTR,
-                         MAC2STR(rcb->mac_addr));
             }
 
-            /* Elevate our broadcast state once we've seen the peer  */
-            if (send_param->state == 0) {
-                send_param->state = 1;
-                ESP_LOGI(TAG, "Discovery: peer seen – upgrading to state=1");
-            }
+            if (send_param->state == 0) send_param->state = 1;
 
-            /* recv_state==1 means the peer has seen us too.
-             * Stop broadcasting and initiate the unicast handshake:
-             * send a state=2 frame directly to the peer's MAC.       */
-            if (recv_state >= 1 && g_role == ROLE_DISCOVERING) {
-                memcpy(s_peer_mac,           rcb->mac_addr, ESP_NOW_ETH_ALEN);
-                memcpy(send_param->dest_mac, rcb->mac_addr, ESP_NOW_ETH_ALEN);
-                send_param->broadcast = false;
-                send_param->state     = 2; /* "registering you as WT peer" */
-                g_role                = ROLE_HANDSHAKING;
-                discovery_data_prepare(send_param);
-                esp_now_send(send_param->dest_mac,
-                             send_param->buffer, send_param->len);
+            if (recv_state == 1 && g_role == ROLE_DISCOVERING) {
+                /* ── Step 1 → Step 2: lock in peer, switch to unicast ──
+                 *
+                 * The peer's MAC has been recorded and an encrypted peer
+                 * entry was already added above (encrypt=true, LMK set).
+                 * From this point all WT frames are sent unicast to
+                 * s_peer_mac over the encrypted channel; broadcast is
+                 * suppressed.  espnow_send_task() will start forwarding
+                 * sensor JSON to the gateway on the next ROLE_IDLE cycle.
+                 * ────────────────────────────────────────────────────── */
+                memcpy(s_peer_mac, rcb->mac_addr, ESP_NOW_ETH_ALEN);
+                g_peer_known          = true;
+                send_param->broadcast = false;   /* stop re-broadcasting  */
+                g_role                = ROLE_IDLE;
+
                 ESP_LOGI(TAG,
-                         "Discovery → Handshaking: unicast state=2 → " MACSTR,
-                         MAC2STR(s_peer_mac));
+                         "Discovery complete!"
+                         "  Peer MAC registered: " MACSTR
+                         "  (encrypted unicast active)"
+                         "  Sensor TX will begin."
+                         "  Press GPIO %d to transmit.",
+                         MAC2STR(s_peer_mac), PTT_BUTTON_GPIO);
             }
             break;
         }
@@ -750,11 +841,16 @@ static esp_err_t wt_start_tasks(void)
     memcpy(sp->dest_mac, s_example_broadcast_mac, ESP_NOW_ETH_ALEN);
     discovery_data_prepare(sp);
 
-    /* Priority 6: audio TX; Priority 5: button; Priority 4: event loop */
+    /* Save pointer so mode_button_task can reset the broadcast state   */
+    s_send_param = sp;
+
+    /* Priority 6: audio TX; Priority 5: PTT button; Priority 4: event loop
+     * Priority 3: mode button (lower than PTT to avoid contention)     */
     xTaskCreate(audio_tx_task,       "audio_tx",   4096, NULL,
                 6, &s_audio_tx_handle);
     xTaskCreate(button_task,         "ptt_btn",    2048, NULL, 5, NULL);
     xTaskCreate(example_espnow_task, "espnow_wt",  4096, sp,   4, NULL);
+    xTaskCreate(mode_button_task,    "mode_btn",   4096, NULL, 3, NULL);
 
     return ESP_OK;
 
@@ -793,6 +889,26 @@ void example_wifi_init(void) { wifi_init_internal(); } /* compat alias */
 
 /* ══════════════════════════════════════════════════════════════════
  * espnow_init_shared()  –  integrated-build entry point
+ *
+ * Initialisation order mirrors the state-machine contract:
+ *
+ *   Step 1 – WT subsystem first
+ *            wt_espnow_subsystem_init() adds the unencrypted broadcast
+ *            peer and launches the three WT tasks.  The discovery task
+ *            immediately begins sending broadcast frames so the two
+ *            devices can find each other (ROLE_DISCOVERING).
+ *
+ *   Step 2 – Gateway peer registration
+ *            Once the WT subsystem is running, the sensor gateway is
+ *            added as a permanent unicast peer.  No data is sent to it
+ *            yet; espnow_send_task() is gated on g_role == ROLE_IDLE,
+ *            which is only reached after discovery completes and the
+ *            WT peer's MAC has been registered as an encrypted unicast
+ *            entry (see example_espnow_task: recv_state == 1 branch).
+ *
+ *   Step 3 – Mark the layer ready
+ *            s_espnow_ready allows espnow_send_task() to progress past
+ *            its first guard; the ROLE_IDLE gate then controls actual TX.
  * ══════════════════════════════════════════════════════════════════ */
 
 esp_err_t espnow_init_shared(void)
@@ -809,26 +925,40 @@ esp_err_t espnow_init_shared(void)
 
     ESP_ERROR_CHECK(esp_now_set_pmk((uint8_t *)CONFIG_ESPNOW_PMK));
 
-    /* Sensor gateway peer (unicast, unencrypted)                       */
+    /* ── Step 1: WT subsystem – starts ROLE_DISCOVERING immediately ── */
+    esp_err_t ret = wt_espnow_subsystem_init();
+    if (ret != ESP_OK) {
+        esp_now_deinit();
+        return ret;
+    }
+    ESP_LOGI(TAG, "WT subsystem started – broadcasting for peer discovery");
+
+    /* ── Step 2: Sensor gateway peer (unicast, unencrypted) ────────── *
+     * Registered now so the peer table is ready the moment the WT      *
+     * state machine transitions to ROLE_IDLE after discovery.          *
+     * espnow_send_task() will not actually transmit until that         *
+     * transition happens (g_role == ROLE_IDLE gate).                   */
     esp_now_peer_info_t *gw = calloc(1, sizeof(*gw));
-    if (!gw) return ESP_ERR_NO_MEM;
+    if (!gw) {
+        esp_now_deinit();
+        return ESP_ERR_NO_MEM;
+    }
     gw->channel = CONFIG_ESPNOW_CHANNEL;
     gw->ifidx   = ESPNOW_WIFI_IF;
     gw->encrypt = false;
     memcpy(gw->peer_addr, g_gateway_mac, ESP_NOW_ETH_ALEN);
-    esp_err_t ret = esp_now_add_peer(gw);
+    ret = esp_now_add_peer(gw);
     free(gw);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Gateway peer add fail: %s", esp_err_to_name(ret));
         esp_now_deinit();
         return ret;
     }
-    ESP_LOGI(TAG, "Gateway peer: " MACSTR, MAC2STR(g_gateway_mac));
+    ESP_LOGI(TAG, "Gateway peer registered: " MACSTR
+             " (TX deferred until WT discovery completes)",
+             MAC2STR(g_gateway_mac));
 
-    /* WT subsystem: broadcast peer + 3 WT tasks                        */
-    ret = wt_espnow_subsystem_init();
-    if (ret != ESP_OK) return ret;
-
+    /* ── Step 3: Allow espnow_send_task() to start polling ─────────── */
     s_espnow_ready = true;
     return ESP_OK;
 }

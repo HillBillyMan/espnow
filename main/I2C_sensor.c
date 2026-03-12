@@ -1,32 +1,44 @@
 /*
- * i2c_sensors.c  –  I2C bus, MAX30102 (heart-rate proxy) and LIS3DH (accelerometer)
+ * i2c_sensors.c  –  I2C bus, MAX30102 (real BPM via PBA algorithm) + LIS3DH
  *
- * All sensor state is kept as module-level statics.  Other translation units
- * access it exclusively through the getter functions declared in i2c_sensors.h.
+ * Heart-rate measurement upgrade
+ * ────────────────────────────────
+ * The old code used a crude IR-intensity proxy (avg_ir / 1 000 000 × 100).
+ * This version uses the SparkFun / Maxim PBA beat-detection algorithm
+ * (heart_rate.c / heart_rate.h).  Every IR sample drained from the FIFO is
+ * passed to hr_process_sample(); when a valid beat is confirmed the 4-sample
+ * rolling BPM average in heart_rate.c is updated.  Call i2c_sensors_get_bpm()
+ * from any task to read it.
  *
- * FIX – i2c_master_bus_add_device() memory leak
- * ──────────────────────────────────────────────
- * The original code called i2c_master_bus_add_device() inside every helper
- * function (max30102_write_register, max30102_read_fifo, lis3dh_read_accel,
- * lis3dh_init).  Because those helpers are called from 20 Hz task loops the
- * device-handle pool was exhausted within ~2 minutes, producing:
+ * MAX30102 configuration changes
+ * ────────────────────────────────
+ * Old: SpO2 mode (0x03), 6 bytes/sample, no soft-reset, no FIFO pointers.
+ * New (matches SparkFun / uploaded reference):
+ *   1. Soft reset (MODE=0x40)           clears all registers
+ *   2. Read INTR_STATUS_1/2             clears pending interrupt flags
+ *   3. Reset FIFO_WR_PTR/OVF/RD_PTR    start from a clean FIFO
+ *   4. FIFO_CONFIG = 0x20               no sample averaging (best AC for PBA)
+ *   5. SPO2_CONFIG = 0x2B               200 sps, 411 µs pulse width
+ *   6. LED1_PA     = 0x36               RED  ~11 mA
+ *   7. LED2_PA     = 0x24               IR    ~7 mA
+ *   8. MODE_CONFIG = 0x02               HR-only (3 bytes/sample, IR only)
  *
- *   E i2c.master: i2c_master_bus_add_device(1107): no memory for i2c master device
- *   ESP_ERR_NO_MEM → abort() → reboot
+ * FIFO reading
+ * ────────────
+ * Old: reads 6 bytes blindly on a fixed 50 ms timer.
+ * New: reads WR_PTR and RD_PTR each cycle and drains all available samples
+ *      (up to 16).  Each 18-bit IR value is fed to hr_process_sample().
+ *      The 10 ms task delay matches 200 sps (~5 ms/sample) so backlog stays ≤2.
  *
- * The fix is straightforward: create each device handle exactly ONCE during
- * the relevant init function and store it as a module-level static.  All read
- * helpers then use the pre-created handle directly without touching the
- * allocator on every call.
- *
- *   s_max30102_dev  – created in max30102_sensor_init(), used by every
- *                     max30102_write_register() and max30102_read_fifo() call.
- *
- *   s_lis3dh_dev    – created in lis3dh_init(), used by every
- *                     lis3dh_read_accel() call.
+ * Previous fixes retained
+ * ────────────────────────
+ * • i2c_master_bus_add_device() memory-leak fix (one handle per sensor, created
+ *   in init, reused on every transaction).
+ * • LIS3DH NACK retry loop (power-on reset can take up to 20 ms).
  */
 
 #include "I2C_sensor.h"
+#include "heart_rate.h"
 
 #include <string.h>
 #include "freertos/FreeRTOS.h"
@@ -34,6 +46,8 @@
 #include "driver/i2c_master.h"
 #include "esp_log.h"
 #include "esp_err.h"
+#include "esp_timer.h"
+#include "inttypes.h"
 
 static const char *TAG = "i2c_sensors";
 
@@ -42,13 +56,19 @@ static const char *TAG = "i2c_sensors";
 #define I2C_SDA_GPIO           GPIO_NUM_47
 #define I2C_SCL_GPIO           GPIO_NUM_48
 
-/* ── MAX30102 register map ────────────────────────────────────────── */
-#define MAX30102_ADDR             0x57
-#define MAX30102_REG_MODE_CONFIG  0x09
-#define MAX30102_REG_SPO2_CONFIG  0x0A
-#define MAX30102_REG_LED1_PA      0x0C
-#define MAX30102_REG_LED2_PA      0x0D
-#define MAX30102_REG_FIFO_DATA    0x07
+/* ── MAX30102 full register map ───────────────────────────────────── */
+#define MAX30102_ADDR              0x57
+#define MAX30102_REG_INTR_STATUS_1 0x00
+#define MAX30102_REG_INTR_STATUS_2 0x01
+#define MAX30102_REG_FIFO_WR_PTR   0x04
+#define MAX30102_REG_OVF_COUNTER   0x05
+#define MAX30102_REG_FIFO_RD_PTR   0x06
+#define MAX30102_REG_FIFO_DATA     0x07
+#define MAX30102_REG_FIFO_CONFIG   0x08
+#define MAX30102_REG_MODE_CONFIG   0x09
+#define MAX30102_REG_SPO2_CONFIG   0x0A
+#define MAX30102_REG_LED1_PA       0x0C   /* RED LED current */
+#define MAX30102_REG_LED2_PA       0x0D   /* IR  LED current */
 
 /* ── LIS3DH register map ──────────────────────────────────────────── */
 #define LIS3DH_ADDR          0x18
@@ -60,10 +80,11 @@ static i2c_master_dev_handle_t s_max30102_dev = NULL;
 static i2c_master_dev_handle_t s_lis3dh_dev   = NULL;
 
 /* ── Shared sensor state ──────────────────────────────────────────── */
-static uint32_t s_ir_value  = 0;
-static uint32_t s_red_value = 0;
+static uint32_t s_ir_value   = 0;
+static uint32_t s_red_value  = 0;   /* always 0 in HR-only mode        */
 static uint32_t s_hr_samples[HR_SAMPLE_COUNT];
-static int      s_hr_index  = 0;
+static int      s_hr_index   = 0;
+static int      s_bpm        = 0;   /* latest PBA 4-beat averaged BPM  */
 
 static int16_t s_accel_x = 0, s_accel_y = 0, s_accel_z = 0;
 static int16_t s_base_x  = 0, s_base_y  = 0, s_base_z  = 0;
@@ -88,40 +109,37 @@ void i2c_sensors_bus_init(i2c_master_bus_handle_t *out_handle)
 }
 
 /* ══════════════════════════════════════════════════════════════════
- * MAX30102 helpers
- *
- * s_max30102_dev must be valid (created by max30102_sensor_init)
- * before either helper is called.
+ * MAX30102 low-level helpers
  * ══════════════════════════════════════════════════════════════════ */
 
-static esp_err_t max30102_write_register(uint8_t reg, uint8_t value)
+static esp_err_t max_wr(uint8_t reg, uint8_t val)
 {
-    uint8_t data[2] = {reg, value};
-    return i2c_master_transmit(s_max30102_dev, data, sizeof(data),
+    uint8_t buf[2] = {reg, val};
+    return i2c_master_transmit(s_max30102_dev, buf, sizeof(buf),
                                I2C_MASTER_TIMEOUT_MS);
 }
 
-static esp_err_t max30102_read_fifo(void)
+static esp_err_t max_r1(uint8_t reg, uint8_t *out)
 {
-    uint8_t reg  = MAX30102_REG_FIFO_DATA;
-    uint8_t data[6];
-    esp_err_t err = i2c_master_transmit_receive(s_max30102_dev,
-                                                 &reg, 1,
-                                                 data, sizeof(data),
-                                                 I2C_MASTER_TIMEOUT_MS);
-    if (err != ESP_OK) return err;
-
-    s_ir_value  = ((uint32_t)data[0] << 16) | ((uint32_t)data[1] << 8) | data[2];
-    s_red_value = ((uint32_t)data[3] << 16) | ((uint32_t)data[4] << 8) | data[5];
-
-    s_hr_samples[s_hr_index] = s_ir_value;
-    s_hr_index = (s_hr_index + 1) % HR_SAMPLE_COUNT;
-    return ESP_OK;
+    return i2c_master_transmit_receive(s_max30102_dev,
+                                       &reg, 1, out, 1,
+                                       I2C_MASTER_TIMEOUT_MS);
 }
+
+static esp_err_t max_rn(uint8_t reg, uint8_t *data, size_t len)
+{
+    return i2c_master_transmit_receive(s_max30102_dev,
+                                       &reg, 1, data, len,
+                                       I2C_MASTER_TIMEOUT_MS);
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * MAX30102 init
+ * ══════════════════════════════════════════════════════════════════ */
 
 void max30102_sensor_init(i2c_master_bus_handle_t bus)
 {
-    /* Create the device handle once – reused by every subsequent call. */
+    /* ── Create device handle once ───────────────────────────────── */
     i2c_device_config_t dcfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address  = MAX30102_ADDR,
@@ -129,31 +147,95 @@ void max30102_sensor_init(i2c_master_bus_handle_t bus)
     };
     ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &dcfg, &s_max30102_dev));
 
-    max30102_write_register(MAX30102_REG_MODE_CONFIG, 0x03); /* SpO2 mode */
-    max30102_write_register(MAX30102_REG_SPO2_CONFIG, 0x27);
-    max30102_write_register(MAX30102_REG_LED1_PA,     0x24);
-    max30102_write_register(MAX30102_REG_LED2_PA,     0x24);
-    vTaskDelay(pdMS_TO_TICKS(100));
-    ESP_LOGI(TAG, "MAX30102 initialised");
+    /* ── 1. Soft reset ───────────────────────────────────────────── */
+    max_wr(MAX30102_REG_MODE_CONFIG, 0x40);
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    /* ── 2. Clear interrupt flags (read-to-clear) ────────────────── */
+    uint8_t dummy;
+    max_r1(MAX30102_REG_INTR_STATUS_1, &dummy);
+    max_r1(MAX30102_REG_INTR_STATUS_2, &dummy);
+
+    /* ── 3. Reset FIFO pointers ──────────────────────────────────── */
+    max_wr(MAX30102_REG_FIFO_WR_PTR,  0x00);
+    max_wr(MAX30102_REG_OVF_COUNTER,  0x00);
+    max_wr(MAX30102_REG_FIFO_RD_PTR,  0x00);
+
+    /* ── 4. FIFO config: no averaging (max AC amplitude for PBA) ─── */
+    max_wr(MAX30102_REG_FIFO_CONFIG, 0x20);
+
+    /* ── 5. SpO2 config: 200 sps, 411 µs pulse width ────────────── */
+    max_wr(MAX30102_REG_SPO2_CONFIG, 0x2B);
+
+    /* ── 6. LED currents: RED ~11 mA, IR ~7 mA ──────────────────── */
+    max_wr(MAX30102_REG_LED1_PA, 0x36);   /* RED */
+    max_wr(MAX30102_REG_LED2_PA, 0x24);   /* IR  */
+
+    /* ── 7. HR-only mode: 3 bytes/sample (IR only) ───────────────── */
+    max_wr(MAX30102_REG_MODE_CONFIG, 0x02);
+
+    /* ── 8. Initialise the PBA heart-rate algorithm ──────────────── */
+    hr_init();
+
+    ESP_LOGI(TAG, "MAX30102 initialised (HR-only, 200 sps, 411 µs, PBA enabled)");
+}
+
+/* Drain all samples currently in the FIFO using WR_PTR / RD_PTR tracking.
+ * Each 18-bit IR sample is fed to hr_process_sample(); when a beat is
+ * confirmed s_bpm is updated.  Returns the number of samples consumed.     */
+static int max30102_drain_fifo(void)
+{
+    uint8_t wr_ptr = 0, rd_ptr = 0;
+    if (max_r1(MAX30102_REG_FIFO_WR_PTR, &wr_ptr) != ESP_OK) return 0;
+    if (max_r1(MAX30102_REG_FIFO_RD_PTR, &rd_ptr) != ESP_OK) return 0;
+
+    int available = (int)((wr_ptr - rd_ptr) & 0x1F); /* 32-entry ring */
+    if (available <= 0) return 0;
+    if (available > 16) available = 16;               /* burst guard   */
+
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+
+    for (int i = 0; i < available; i++) {
+        uint8_t raw[3];
+        if (max_rn(MAX30102_REG_FIFO_DATA, raw, sizeof(raw)) != ESP_OK)
+            return i;
+
+        /* 18-bit IR value (HR-only mode: 3 bytes per sample) */
+        uint32_t ir = (((uint32_t)raw[0] << 16) |
+                       ((uint32_t)raw[1] <<  8) |
+                        (uint32_t)raw[2]) & 0x3FFFF;
+
+        s_ir_value = ir;
+        s_hr_samples[s_hr_index] = ir;
+        s_hr_index = (s_hr_index + 1) % HR_SAMPLE_COUNT;
+
+        if (hr_process_sample(ir, now_ms)) {
+            s_bpm = hr_get_bpm();
+            ESP_LOGD(TAG, "Beat! BPM=%d  IR=%" PRIu32, s_bpm, ir);
+        }
+    }
+    return available;
 }
 
 /* ══════════════════════════════════════════════════════════════════
  * LIS3DH helpers
  *
- * s_lis3dh_dev is created inside lis3dh_init(), which is called
- * once from accel_task() before the read loop begins.
+ * Split into two functions so the handle allocation (never retried)
+ * is separate from the CTRL1 write (retried on NACK during power-on).
  * ══════════════════════════════════════════════════════════════════ */
 
-static esp_err_t lis3dh_init(i2c_master_bus_handle_t bus)
+static void lis3dh_create_device(i2c_master_bus_handle_t bus)
 {
-    /* Create the device handle once – reused by every subsequent call. */
     i2c_device_config_t dcfg = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .device_address  = LIS3DH_ADDR,
         .scl_speed_hz    = 100000,
     };
     ESP_ERROR_CHECK(i2c_master_bus_add_device(bus, &dcfg, &s_lis3dh_dev));
+}
 
+static esp_err_t lis3dh_configure(void)
+{
     uint8_t data[2] = {LIS3DH_REG_CTRL1, 0x57}; /* 100 Hz, all axes */
     return i2c_master_transmit(s_lis3dh_dev, data, sizeof(data),
                                I2C_MASTER_TIMEOUT_MS);
@@ -181,21 +263,41 @@ static esp_err_t lis3dh_read_accel(void)
 
 void sensor_task(void *pvParameter)
 {
-    /* max30102_sensor_init() (and therefore s_max30102_dev) is already
-     * set up by app_main before this task is created.                  */
+    /* max30102_sensor_init() called by app_main before task creation.  */
     (void)pvParameter;
     while (1) {
-        max30102_read_fifo();
-        vTaskDelay(pdMS_TO_TICKS(50)); /* 20 Hz */
+        max30102_drain_fifo();
+        vTaskDelay(pdMS_TO_TICKS(10)); /* 100 Hz poll; sensor at 200 sps */
     }
 }
 
 void accel_task(void *pvParameter)
 {
     i2c_master_bus_handle_t bus = (i2c_master_bus_handle_t)pvParameter;
-    /* lis3dh_init() creates s_lis3dh_dev exactly once here.            */
-    ESP_ERROR_CHECK(lis3dh_init(bus));
-    vTaskDelay(pdMS_TO_TICKS(100));
+
+    /* ── Step 1: create device handle (once, never retried) ──────── */
+    lis3dh_create_device(bus);
+
+    /* ── Step 2: write CTRL1 with retry ─────────────────────────────
+     * LIS3DH can NACK during internal power-on reset (up to ~20 ms).
+     * Retry up to 20 × 10 ms = 200 ms budget.                        */
+    esp_err_t err = ESP_FAIL;
+    for (int attempt = 1; attempt <= 20; attempt++) {
+        err = lis3dh_configure();
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "LIS3DH initialised (attempt %d)", attempt);
+            break;
+        }
+        ESP_LOGW(TAG, "LIS3DH NACK on attempt %d – retrying in 10 ms", attempt);
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "LIS3DH init failed after 20 attempts – accel disabled");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(100)); /* settle after CTRL1 write */
     while (1) {
         lis3dh_read_accel();
         vTaskDelay(pdMS_TO_TICKS(50)); /* 20 Hz */
@@ -207,13 +309,18 @@ void accel_task(void *pvParameter)
  * ══════════════════════════════════════════════════════════════════ */
 
 uint32_t i2c_sensors_get_ir(void)  { return s_ir_value;  }
-uint32_t i2c_sensors_get_red(void) { return s_red_value; }
+uint32_t i2c_sensors_get_red(void) { return s_red_value; } /* 0 in HR-only */
 
 float i2c_sensors_get_avg_ir(void)
 {
     uint64_t sum = 0;
     for (int i = 0; i < HR_SAMPLE_COUNT; i++) sum += s_hr_samples[i];
     return (float)sum / HR_SAMPLE_COUNT;
+}
+
+int i2c_sensors_get_bpm(void)
+{
+    return s_bpm;
 }
 
 void i2c_sensors_get_accel(int16_t *x, int16_t *y, int16_t *z)

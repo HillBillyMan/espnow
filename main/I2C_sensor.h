@@ -15,8 +15,8 @@
  *   MAX30102  → 0x57  (IR + RED FIFO)
  *   LIS3DH    → 0x18  (X / Y / Z @ 100 Hz)
  */
-#ifndef I2C_SENSORS_H
-#define I2C_SENSORS_H
+#ifndef I2C_SENSOR_H
+#define I2C_SENSOR_H
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -67,11 +67,16 @@ uint32_t i2c_sensors_get_ir(void);
 uint32_t i2c_sensors_get_red(void);
 
 /**
- * @brief  Mean of the last HR_SAMPLE_COUNT IR readings.
- *         Converted to a 0–100 % proxy by the caller:
- *           hr_percent = (avg_ir / 1 000 000) × 100
+ * @brief  Mean of the last HR_SAMPLE_COUNT raw IR readings.
+ *         Useful for signal-quality diagnostics.
  */
 float i2c_sensors_get_avg_ir(void);
+
+/**
+ * @brief  Latest 4-beat averaged BPM from the SparkFun/Maxim PBA algorithm.
+ *         Returns 0 until at least 4 valid beats have been detected.
+ */
+int i2c_sensors_get_bpm(void);
 
 /**
  * @brief  Latest accelerometer readings.
