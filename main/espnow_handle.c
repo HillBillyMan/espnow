@@ -108,7 +108,7 @@ uint8_t s_example_broadcast_mac[ESP_NOW_ETH_ALEN] = {
 
 /* Sensor gateway MAC                                                   */
 uint8_t g_gateway_mac[ESP_NOW_ETH_ALEN] = {
-    0xb8, 0xf8, 0x62, 0xe2, 0xd4, 0x68
+    0x94, 0xa9, 0x90, 0x0c, 0xf0, 0xe0
 };
 
 /* ══════════════════════════════════════════════════════════════════

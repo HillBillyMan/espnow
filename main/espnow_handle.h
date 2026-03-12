@@ -69,7 +69,7 @@
 /* External PTT button (active-HIGH, internal pull-down).
  * Must be on a different GPIO than BOOT_BUTTON_GPIO.
  * Change to match your hardware wiring.                                 */
-#define PTT_BUTTON_GPIO     GPIO_NUM_1
+#define PTT_BUTTON_GPIO     GPIO_NUM_15
 
 /* ── ESP-NOW tunables ───────────────────────────────────────────────── */
 #define ESPNOW_QUEUE_SIZE   8
