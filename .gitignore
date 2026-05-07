@@ -76,6 +76,7 @@ Desktop.ini
 *.workspace # General workspace files, can be from various tools
 *.suo       # Visual Studio Solution User Options
 *.sln.docstates # Visual Studio
+<<<<<<< HEAD
 
 # KiCad specific
 *.kicad_prl
@@ -84,3 +85,7 @@ Desktop.ini
 *.bck
 fp-info-cache
 _autosave-*
+=======
+# VS Code workspace settings
+.vscode/
+>>>>>>> 076ce27307090f62f664798aa69222887abb19a6
